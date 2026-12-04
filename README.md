@@ -6,17 +6,7 @@
 
 Curio 是一個個人使用、以訂閱為核心的資訊收集與轉發服務。
 
-有時候我們會偶然發現感興趣的網站，想持續追蹤，但看完後往往就忘了。Curio 希望讓使用者貼入一個 URL，探索它可以建立哪些訂閱，持續收集新內容，並透過 Telegram 等管道閱讀，同時留下個人的興趣時間軸。
-
-## 品牌概念
-
-`Curio` 同時代表：
-
-- 因為好奇而收藏的古玩與奇物；
-- 偶然遇見、值得留下的網站與內容；
-- 長期累積後形成的個人興趣軌跡。
-
-產品形象結合古玩櫃、標本盒、收藏標籤、地圖與探索路徑。視覺可使用黃銅、舊紙、深墨綠與木質棕，呈現收藏與追尋的感覺。
+有時候我們會偶然發現感興趣的網站，想持續追蹤，但看完後往往就忘了。Curio 希望讓使用者貼入一個 URL，探索它可以建立哪些訂閱，持續收集新內容，並透過 Telegram 等管道閱讀，同時留下個人的興趣時間軸。品牌與視覺見 [`brand/README.md`](brand/README.md)。
 
 ## 核心流程
 
@@ -66,145 +56,22 @@ Webhook 會接收 `message`、`callback_query`、`channel_post` 與 `edited_chan
 
 Curio 不直接執行 SMTP server。郵件服務收到信件後，應將信件內容轉成 JSON，並以 `X-Curio-Email-Secret` 呼叫 `POST /email/inbound`。同一個 `Message-ID` 會去重；沒有 `Message-ID` 時使用寄件者、主旨、日期與內容建立 hash。Curio 初期只保存純文字內容，不自動下載附件。Cloudflare Worker scaffold 位於 [`cloudflare/email-worker/`](cloudflare/email-worker/)，可接上 `reader@pdzeng.com`。
 
-## 產品方向
-
-### 建立訂閱
-
-貼入網站或內容 URL 後，Curio 應列出可能的訂閱方式。例如：
-
-- 網站的 RSS 或 Atom feed；
-- GitHub repository 的 releases、commits、issues；
-- YouTube channel 的新影片；
-- 未來透過 `xbird` 等 CLI 取得的平台內容。
-
-### Telegram 閱讀器
-
-使用者提供 Telegram Bot Token 與目標 Channel，Curio 將訂閱取得的新內容去重、轉譯並推播至頻道。不同頻道可以呈現不同主題或篩選條件。
-
-Telegram public channel source 預設輪詢 `https://t.me/s/<username>` 的公開 HTML，解析 message ID、文字、時間與貼文連結，再建立 canonical item。初次 poll 可設定 backfill 與 initial delivery；後續依 message ID 去重，也會更新頁面中仍可見的編輯內容。HTML 結構變更可能需要調整 scraper。Bot webhook adapter 仍可供需要 forward-only 事件的來源使用。
-
-### 個人時間軸
-
-資料庫保存曾經收集與閱讀的內容，形成個人資訊時間軸，未來可支援：
-
-- seen、saved、archived 等狀態；
-- tags 與 collections；
-- 來源、主題與時間統計；
-- 興趣變化與注意力分布觀測；
-- 在可行且尊重隱私的前提下，自動記錄部分瀏覽或收藏行為。
-
 ## 架構原則
 
-Curio 採用 Database-first 模組化單體：
+Database-first 模組化單體，包成單一 Docker 服務（HTTP API、CLI、scheduler、job worker、source／destination adapters 同一個 process）。Image 只放程式；SQLite、`media/`、`backups/` 放 persistent volume。
 
-```text
-Source Adapters
-  ↓
-Canonical Items
-  ↓
-SQLite
-  ↓
-Destination Adapters
-```
+- Source adapter 只有兩個能力：`probe(input)` 列出可建立的訂閱，`poll(subscription)` 依 cursor 取增量。Telegram webhook 與 Email inbound 是事件型來源，不經 scheduler poll。
+- CLI、HTTP API、Web、Telegram Bot 共用同一套 service 與資料庫，不各自實作抓取、去重或投遞。
+- 單人、單台 Linux server：不需要 PostgreSQL、Redis、Kafka 或多使用者權限。
 
-第一版預計包裝為單一 Docker 服務：
+## 暫緩
 
-```text
-Curio Container
-├── HTTP API
-├── CLI
-├── Scheduler
-├── Job Worker
-├── Source Adapters
-├── Telegram Destination Adapter
-└── SQLite client
-
-Persistent Volume
-├── curio.db
-├── media/
-└── backups/
-```
-
-程式與資料分離。Docker image 只包含程式；SQLite、媒體與備份存放在 persistent volume。
-
-## 核心模組
-
-### Source Adapter
-
-來源 Adapter 負責兩件事：
-
-1. `probe(input)`：判斷 URL 可以建立哪些訂閱；
-2. `poll(subscription)`：根據 cursor 取得增量內容。
-
-事件型來源也可以直接接收外部事件，例如 Telegram webhook 與 Email inbound，不經過 scheduler poll。
-
-第一批可考慮：
-
-- RSS / Atom；
-- X profiles via pinned `xbird`；
-- GitHub、YouTube 與 Telegram public channel。
-
-### Destination Adapter
-
-第一個輸出為 Telegram Bot API，負責：
-
-- 驗證 Bot Token 與 Channel；
-- 格式化訊息並處理長度限制；
-- 發送文字、連結與媒體；
-- 處理 rate limit 與失敗重試；
-- 保存 Telegram `message_id`，供未來更新或刪除使用。
-
-### Database
-
-SQLite 保存：
-
-- subscriptions 與 cursor；
-- canonical items；
-- tags 與時間軸狀態；
-- destinations 與 routes；
-- jobs 與 retry 狀態；
-- deliveries 與 Telegram message ID。
-
-單人、單台 Linux Server 的第一版不需要 PostgreSQL、Redis、Kafka 或多使用者權限系統。
-
-## 預想 CLI
-
-```bash
-curio probe <url>
-curio follow <url>
-curio subscriptions list
-curio destinations add telegram
-curio timeline
-curio stats
-curio status
-curio retry <job-id>
-curio backup
-```
-
-CLI、HTTP API 與未來的 App 應共用同一套核心模組與資料庫，不各自實作抓取、去重或投遞邏輯。
-
-## 第一版範圍
-
-第一版優先完成：
-
-1. Probe URL 並顯示訂閱候選；
-2. 建立及管理 subscription；
-3. 設定 Telegram destination；
-4. 選擇首次 backfill 範圍；
-5. 定期取得增量內容；
-6. SQLite 去重與持久化 cursor；
-7. Telegram 投遞、重試與狀態查詢；
-8. Docker 部署與資料備份；
-9. 共用 Email Inbox 與電子報 inbound 收件；
-10. Responsive Web Reader、safe article blocks 與 summary-only 全文擷取；
-11. Read/favorite state、saved quotes 與 manifest-first Agent Reader 操作。
-
-暫緩：
-
-- AI 摘要與翻譯；
-- 多使用者與權限；
+- AI 摘要、分類、翻譯與推薦；
+- 多使用者、權限與計費；
 - private Telegram channel；
-- 大規模媒體永久保存。
+- 通用 headless-browser 爬蟲與大量媒體永久保存；
+- 原生 App（先用 responsive Web）；
+- Bilibili、小紅書 adapter（NO-GO 理由見 [`docs/source-feasibility.md`](docs/source-feasibility.md)）。
 
 ## 技術棧
 
@@ -386,6 +253,8 @@ Runner 會：
 
 `personal-vps` 的 immutable deployment、Telegram smoke、backup、restore 與 rollback 流程見 [`docs/deployment-personal-vps.md`](docs/deployment-personal-vps.md)。Production Compose 位於 [`deploy/compose.production.yaml`](deploy/compose.production.yaml)，不發布 host port。Installer 必須收到明確接受的 full revision SHA 與 image tag，不再默認到舊版 release；它會先寫入 root-owned `release-manifest.env` 作為本次 desired release target，再切換 Compose/runtime 並驗證。失敗時不自動 rollback，依 runbook 手動處理；已知舊版 rollback 先記錄 root-owned `legacy-release-manifest.env` 再使用 `status-legacy.sh`。
 
+Curio 接入既有 `personal-infra_private` network，由 `personal-infra-cloudflared-services-1` 轉發（`Cloudflare Tunnel → http://curio:3000`）。不另建 Tunnel credential、不另起 `cloudflared` container；正式 route、hostname 與 credential 由 `/opt/personal-infra` 管理，不放在本 repo。
+
 ## Docker
 
 建立 personal-vps 相容的 external network（本機第一次測試才需要）：
@@ -419,38 +288,15 @@ docker run --rm --network personal-infra_private oven/bun:1.3.5-alpine \
 bun run smoke:docker
 ```
 
-## personal-vps 部署設計
-
-正式部署目標為 `personal-vps`，預計目錄：
-
-```text
-/opt/curio/
-├── compose.yaml
-├── .env
-└── data/
-    ├── curio.db
-    ├── media/
-    └── backups/
-```
-
-Curio 接入既有 `personal-infra_private` network，由現有的
-`personal-infra-cloudflared-services-1` 轉發：
-
-```text
-Cloudflare Tunnel → http://curio:3000
-```
-
-不建立額外 Tunnel credential，也不啟動另一個 `cloudflared` container。正式 route、hostname 與 credential 由 `/opt/personal-infra` 管理，不存放在 Curio repository。
-
 ## Backup 與還原
 
-備份執行中的 SQLite 前應使用 SQLite backup API 或 `VACUUM INTO`，不要只複製 `.db` 而忽略 WAL：
+正式環境的每日備份與 restore rehearsal 見 [`docs/deployment-personal-vps.md`](docs/deployment-personal-vps.md) §4。本機手動備份要用 SQLite backup API 或 `VACUUM INTO`，不要只複製 `.db` 而漏掉 WAL：
 
 ```bash
 sqlite3 data/curio.db "VACUUM INTO 'backups/curio-backup.db'"
 ```
 
-還原前先停止 Curio，保留目前 database，再將已驗證的 backup 放回 `data/curio.db`。正式 backup automation 不在目前 Infra Sprint 範圍。
+還原前先停止 Curio，保留目前 database，再將已驗證的 backup 放回 `data/curio.db`。
 
 ## Troubleshooting
 
@@ -474,14 +320,4 @@ network personal-infra_private declared as external, but could not be found
 
 Curio 本身不需要 Cloudflare token。Tunnel 由 `personal-infra` 的既有 `cloudflared-services` 管理。
 
-## CI
-
-GitHub Actions 在 push 與 pull request 執行：
-
-- frozen dependency install；
-- TypeScript typecheck；
-- Biome lint / format check；
-- unit tests；
-- Docker image build。
-
-更多開發規則請見 [`CONTRIBUTING.md`](./CONTRIBUTING.md)。
+更多開發規則見 [`CONTRIBUTING.md`](./CONTRIBUTING.md)。
